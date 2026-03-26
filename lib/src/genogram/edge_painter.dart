@@ -186,7 +186,13 @@ class GenogramEdgePainter<E> extends CustomPainter {
     for (final Node<E> child in nodes) {
       final String? fatherId = controller.fatherProvider(child.data);
       final String? motherId = controller.motherProvider(child.data);
-      if (fatherId == null && motherId == null) continue;
+      final List<String> additionalIds =
+          controller.additionalParentsProvider?.call(child.data) ?? [];
+
+      // Skip if no parent info
+      if (fatherId == null && motherId == null && additionalIds.isEmpty) {
+        continue;
+      }
 
       Node<E>? father;
       Node<E>? mother;
@@ -261,6 +267,18 @@ class GenogramEdgePainter<E> extends CustomPainter {
       } else if (mother != null) {
         edges.addAll(
             _buildSingleParentEdges(mother, child, isMarriedFemale, 'mother'));
+      }
+
+      // Draw connections from additional parents (e.g. step parents, adoptive parents)
+      for (final additionalId in additionalIds) {
+        try {
+          final additionalParent = nodes.firstWhere(
+              (node) => controller.idProvider(node.data) == additionalId);
+          edges.addAll(_buildSingleParentEdges(
+              additionalParent, child, isMarriedFemale, 'additional'));
+        } catch (_) {
+          // Additional parent node not found, skip
+        }
       }
     }
 
