@@ -91,6 +91,15 @@ abstract class BaseGraphState<E, T extends BaseGraph<E>> extends State<T> {
   @protected
   Node<E>? lastDraggedNode;
 
+  // ── canvas double-tap via raw Listener (bypasses gesture arena) ──────────────
+  // ScaleGestureRecognizer eagerly wins the arena on every pointer-down, so a
+  // GestureDetector.onDoubleTap placed inside the content Stack is never
+  // reached.  Listener uses raw pointer routing and is unaffected by the arena.
+  final Set<int> _canvasPointers = {};
+  Offset? _canvasPointerDownPos;
+  DateTime? _lastCanvasTapTime;
+  Offset? _lastCanvasTapPos;
+
   // Protected getters for subclasses
   @protected
   List<Node<E>> get overlappingNodes => overlapping;
@@ -141,19 +150,54 @@ abstract class BaseGraphState<E, T extends BaseGraph<E>> extends State<T> {
             child: Stack(
               clipBehavior: Clip.none,
               children: [
-                // Transparent full-canvas layer that captures double-taps.
-                // Being the FIRST child it sits below edges and nodes, so it
-                // never blocks node interactions. localPosition is already in
-                // canvas coordinates because this widget lives inside the
-                // CustomInteractiveViewer's transform.
+                // Raw-pointer double-tap layer — sits below edges and nodes so
+                // it never blocks node interactions.  Uses Listener (not
+                // GestureDetector) so it bypasses the gesture arena entirely:
+                // ScaleGestureRecognizer can't steal the events.
+                // localPosition is already in canvas coordinates because this
+                // widget lives inside CustomInteractiveViewer's Transform.
                 if (widget.onCanvasDoubleTap != null)
                   Positioned.fill(
-                    child: GestureDetector(
+                    child: Listener(
                       behavior: HitTestBehavior.translucent,
-                      onDoubleTapDown: (d) =>
-                          widget.onCanvasDoubleTap!(d.localPosition),
-                      // Absorb the onDoubleTap so the recogniser stays active
-                      onDoubleTap: () {},
+                      onPointerDown: (event) {
+                        _canvasPointers.add(event.pointer);
+                        // Only track single-touch; multi-touch = pinch, not tap.
+                        _canvasPointerDownPos =
+                            _canvasPointers.length == 1
+                                ? event.localPosition
+                                : null;
+                      },
+                      onPointerUp: (event) {
+                        _canvasPointers.remove(event.pointer);
+                        final downPos = _canvasPointerDownPos;
+                        _canvasPointerDownPos = null;
+                        if (downPos == null) return;
+                        // Filter out drags (moved more than 20 px from down pos).
+                        if ((event.localPosition - downPos).distance > 20) {
+                          return;
+                        }
+                        final now = DateTime.now();
+                        final pos = event.localPosition;
+                        final prev = _lastCanvasTapTime;
+                        final prevPos = _lastCanvasTapPos;
+                        if (prev != null &&
+                            prevPos != null &&
+                            now.difference(prev).inMilliseconds < 350 &&
+                            (pos - prevPos).distance < 50) {
+                          // Second tap close in time & space → double-tap!
+                          widget.onCanvasDoubleTap!(pos);
+                          _lastCanvasTapTime = null;
+                          _lastCanvasTapPos = null;
+                        } else {
+                          _lastCanvasTapTime = now;
+                          _lastCanvasTapPos = pos;
+                        }
+                      },
+                      onPointerCancel: (event) {
+                        _canvasPointers.remove(event.pointer);
+                        _canvasPointerDownPos = null;
+                      },
                     ),
                   ),
                 ...buildGraphElements(context),
