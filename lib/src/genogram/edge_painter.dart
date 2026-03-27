@@ -120,12 +120,23 @@ class GenogramEdgePainter<E> extends CustomPainter {
           config.marriageColors[i % config.marriageColors.length];
       _marriageColors[marriageKey] = marriageColor;
 
-      // Get connection points
-      final Offset husbandConn =
-          _getConnectionPoint(husband, ConnectionPoint.right);
-      final Offset wifeConn = _getConnectionPoint(wife, ConnectionPoint.left);
+      // Detect which side the wife is on relative to the husband.
+      // With a single wife she is always to the right; with two wives the first
+      // is placed to the LEFT of the husband by the layout algorithm.
+      final bool wifeIsOnLeft =
+          controller.orientation == GraphOrientation.topToBottom
+              ? wife.position.dx < husband.position.dx
+              : wife.position.dy < husband.position.dy;
 
-      // Apply offset for multiple marriages
+      // Connect from the correct side of each node
+      final Offset husbandConn = wifeIsOnLeft
+          ? _getConnectionPoint(husband, ConnectionPoint.left)
+          : _getConnectionPoint(husband, ConnectionPoint.right);
+      final Offset wifeConn = wifeIsOnLeft
+          ? _getConnectionPoint(wife, ConnectionPoint.right)
+          : _getConnectionPoint(wife, ConnectionPoint.left);
+
+      // Apply a small vertical offset for multiple marriages to avoid overlap
       final double offset = -5.0 * spouseIndex;
       final Offset husbandOffset, wifeOffset;
 
@@ -151,13 +162,14 @@ class GenogramEdgePainter<E> extends CustomPainter {
         ..style = marriageStyle.lineStyle.paintStyle;
 
       // Draw the marriage line
-      canvas.drawLine(husbandOffset, wifeOffset,
-          marriagePaint); // Calculate connection point based on spouse index
-      // For first spouse (index 0): use midpoint (ratio 0.5)
-      // For additional spouses: move closer to wife (ratio > 0.5)
-      double connectionRatio = spouseIndex == 0 ? 0.5 : 0.9;
+      canvas.drawLine(husbandOffset, wifeOffset, marriagePaint);
 
-      // Store the weighted point for child connections
+      // Always anchor child connections at the midpoint of the marriage line.
+      // With a symmetric two-wife layout (W1 — H — W2) both lines are on
+      // opposite sides, so midpoint works correctly for each without overlap.
+      const double connectionRatio = 0.5;
+
+      // Store the midpoint for parent-child connection drawing
       _marriagePoints[marriageKey] = Offset(
           husbandOffset.dx +
               (wifeOffset.dx - husbandOffset.dx) * connectionRatio,

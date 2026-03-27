@@ -197,27 +197,35 @@ class GenogramController<E> extends BaseGraphController<E> {
       return _spousesCache[personId]!;
     }
 
-    // Create a set to avoid duplicate spouses
-    final Set<Node<E>> spouses = {};
+    // Use a linked map to preserve insertion order while avoiding duplicates
+    final Map<String, Node<E>> spouseMap = {};
 
-    // Method 1: Direct approach - get spouses listed on this person
+    // Method 1: Direct approach — iterate spouseIds in their declared order so
+    // the first spouse is always at index 0 (used for left/right placement).
     final spouseIds = spousesProvider(data) ?? [];
-    spouses.addAll(
-        nodes.where((node) => spouseIds.contains(idProvider(node.data))));
+    for (final spouseId in spouseIds) {
+      try {
+        final node =
+            nodes.firstWhere((n) => idProvider(n.data) == spouseId);
+        spouseMap[spouseId] = node;
+      } catch (_) {
+        // Spouse node not found — skip
+      }
+    }
 
-    // Method 2: Reverse lookup - find nodes that list this person as their spouse
-    // Using where function for better readability and performance
-    spouses.addAll(nodes.where((potentialSpouse) {
-      // Skip self
-      if (idProvider(potentialSpouse.data) == personId) return false;
-
-      // Check if this potential spouse lists our person as their spouse
+    // Method 2: Reverse lookup — add any spouses not declared on this person
+    for (final potentialSpouse in nodes) {
+      final potentialId = idProvider(potentialSpouse.data);
+      if (potentialId == personId) continue;
       final otherSpouseIds = spousesProvider(potentialSpouse.data) ?? [];
-      return otherSpouseIds.contains(personId);
-    }));
+      if (otherSpouseIds.contains(personId) &&
+          !spouseMap.containsKey(potentialId)) {
+        spouseMap[potentialId] = potentialSpouse;
+      }
+    }
 
     // Cache the result for future calls
-    final result = spouses.toList();
+    final result = spouseMap.values.toList();
     _spousesCache[personId] = result;
 
     return result;
@@ -345,11 +353,11 @@ class GenogramController<E> extends BaseGraphController<E> {
 
       // Handle male nodes - include the man and all his spouses in the group
       if (isMale(node.data)) {
-        // Add the male node first
+        // Add the male node first (may be moved to index 1 below)
         coupleGroup.add(node);
         laidOut.add(node);
 
-        // Get all spouses, regardless of whether they've been positioned
+        // Get all spouses in spousesProvider order (order matters for placement)
         final List<Node<E>> spouses = getSpouseList(node.data);
 
         // For any spouse that has been positioned already, remove from laidOut
@@ -358,9 +366,18 @@ class GenogramController<E> extends BaseGraphController<E> {
           laidOut.remove(spouse);
         }
 
-        // Add all wives to the right/below of the husband depending on orientation
-        coupleGroup.addAll(spouses);
-        laidOut.addAll(spouses);
+        if (spouses.length >= 2) {
+          // Two or more spouses: place first wife on the LEFT of husband,
+          // remaining wives on the RIGHT.  Layout: [W1, H, W2, W3, ...]
+          coupleGroup.insert(0, spouses.first);
+          laidOut.add(spouses.first);
+          coupleGroup.addAll(spouses.sublist(1));
+          laidOut.addAll(spouses.sublist(1));
+        } else {
+          // Single spouse: standard [H, W] layout (wife to the right)
+          coupleGroup.addAll(spouses);
+          laidOut.addAll(spouses);
+        }
       }
       // Handle female nodes - if processing a female directly, she forms her own group
       else {
