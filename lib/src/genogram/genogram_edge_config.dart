@@ -20,10 +20,7 @@ class GenogramEdgeConfig {
   /// Colors to use for different marriage connections
   final List<Color> marriageColors;
 
-  /// Distance from the near spouse's edge to the child-drop anchor point
-  /// along the marriage line (pixels).  A value of 0 means the anchor sits
-  /// exactly at the midpoint of the line; increase to shift the anchor
-  /// toward the right/bottom spouse.  Defaults to 0 (midpoint).
+  /// Distance from spouse along the marriage line for label/child anchor
   final double marriageAnchorDistance;
 
   /// Creates a new genogram edge configuration with default styling
@@ -46,7 +43,7 @@ class GenogramEdgeConfig {
       Colors.purple,
       Colors.teal,
     ],
-    this.marriageAnchorDistance = 0,
+    this.marriageAnchorDistance = 16.0,
   });
 
   /// Gets the appropriate marriage style based on the provided status

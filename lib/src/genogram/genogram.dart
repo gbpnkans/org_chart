@@ -7,6 +7,7 @@ import 'package:org_chart/src/genogram/genogram_controller.dart';
 import 'package:org_chart/src/base/base_graph.dart';
 import 'package:org_chart/src/genogram/edge_painter.dart';
 import 'package:org_chart/src/genogram/genogram_edge_config.dart';
+import 'package:org_chart/src/common/edge_label_layer.dart';
 
 /// A widget that displays an organizational chart
 class Genogram<E> extends BaseGraph<E> {
@@ -21,7 +22,6 @@ class Genogram<E> extends BaseGraph<E> {
   Genogram({
     super.key,
     required super.controller,
-    // required GenogramController<E> super.controller,
     required super.builder,
     super.isDraggable,
     super.curve,
@@ -30,6 +30,9 @@ class Genogram<E> extends BaseGraph<E> {
     super.cornerRadius,
     super.arrowStyle,
     super.lineEndingType,
+    super.edgeStyleProvider,
+    super.edgeLabelBuilder,
+    super.edgeLabelConfig,
     super.optionsBuilder,
     super.onOptionSelect,
     super.viewerController,
@@ -48,10 +51,31 @@ class Genogram<E> extends BaseGraph<E> {
 
 class GenogramState<E> extends BaseGraphState<E, Genogram<E>> {
   late GenogramEdgePainter<E> _edgePainter;
+  TextDirection _textDirection = TextDirection.ltr;
   @override
   void initState() {
     super.initState();
-    _edgePainter = GenogramEdgePainter<E>(
+    _edgePainter = _createEdgePainter();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final TextDirection direction = Directionality.of(context);
+    if (_textDirection != direction) {
+      _textDirection = direction;
+      _edgePainter = _createEdgePainter();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant Genogram<E> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _edgePainter = _createEdgePainter();
+  }
+
+  GenogramEdgePainter<E> _createEdgePainter() {
+    return GenogramEdgePainter<E>(
       controller: controller,
       linePaint: widget.linePaint,
       arrowStyle: widget.arrowStyle,
@@ -59,6 +83,8 @@ class GenogramState<E> extends BaseGraphState<E, Genogram<E>> {
       lineEndingType: widget.lineEndingType,
       config: widget.edgeConfig,
       marriageStatusProvider: widget.marriageStatusProvider,
+      edgeStyleProvider: widget.edgeStyleProvider,
+      textDirection: _textDirection,
     );
   }
 
@@ -66,6 +92,7 @@ class GenogramState<E> extends BaseGraphState<E, Genogram<E>> {
   List<Widget> buildGraphElements(BuildContext context) {
     return [
       buildEdges(),
+      buildEdgeLabels(),
       ...buildNodes(context)..sort((a, b) => a.isBeingDragged ? 1 : -1),
     ];
   }
@@ -86,26 +113,46 @@ class GenogramState<E> extends BaseGraphState<E, Genogram<E>> {
   @override
   Widget buildEdges() {
     return CustomPaint(
+      size: controller.getSize(),
       painter: _edgePainter,
     );
   }
 
+  Widget buildEdgeLabels() {
+    if (widget.edgeLabelBuilder == null) {
+      return const SizedBox.shrink();
+    }
+
+    final Size graphSize = controller.getSize();
+    return SizedBox(
+      width: graphSize.width,
+      height: graphSize.height,
+      child: EdgeLabelLayer<E>(
+        edges: _edgePainter.buildEdges(),
+        labelBuilder: widget.edgeLabelBuilder!,
+        config: widget.edgeLabelConfig,
+        graphSize: graphSize,
+        edgeStyleProvider: widget.edgeStyleProvider,
+      ),
+    );
+  }
+
   @override
-  List<CustomAnimatedPositioned> buildNodes(BuildContext context,
+  List<CustomAnimatedPositionedDirectional> buildNodes(BuildContext context,
       {List<Node<E>>? nodesToDraw, bool hidden = false, int level = 1}) {
     final nodes = nodesToDraw ?? controller.nodes;
-    final List<CustomAnimatedPositioned> nodeWidgets = [];
+    final List<CustomAnimatedPositionedDirectional> nodeWidgets = [];
 
     for (Node<E> node in nodes) {
       final String nodeId = controller.idProvider(node.data);
 
       nodeWidgets.add(
-        CustomAnimatedPositioned(
+        CustomAnimatedPositionedDirectional(
           key: ValueKey(nodeId),
           isBeingDragged: nodeId == draggedID,
           duration: nodeId == draggedID ? Duration.zero : widget.duration,
           curve: widget.curve,
-          left: node.position.dx,
+          start: node.position.dx,
           top: node.position.dy,
           width: controller.boxSize.width,
           height: controller.boxSize.height,

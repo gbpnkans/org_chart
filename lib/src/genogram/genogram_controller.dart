@@ -43,6 +43,9 @@ class GenogramController<E> extends BaseGraphController<E> {
   /// Cache for generation level calculations
   final Map<String, int> _levelCache = {};
 
+  /// Spacing between spouses in a couple group
+  late double spouseSpacing;
+
   /// Creates a genogram controller with the specified parameters
   ///
   /// [items]: List of data items to display in the genogram
@@ -55,7 +58,6 @@ class GenogramController<E> extends BaseGraphController<E> {
   /// [spousesProvider]: Function to extract spouse IDs from a data item
   /// [genderProvider]: Function to determine gender (0=male, 1=female) of a data item
   /// [orientation]: Initial layout orientation (default: topToBottom)
-  /// [spouseSpacing]: Spacing between a husband and wife (defaults to [spacing])
   GenogramController({
     required super.items,
     super.boxSize = GenogramConstants.defaultBoxSize,
@@ -73,9 +75,6 @@ class GenogramController<E> extends BaseGraphController<E> {
     // Calculate initial positions after construction
     calculatePosition();
   }
-
-  /// Spacing between spouses in a couple group (defaults to [spacing])
-  late double spouseSpacing;
 
   /// Clears all caches when items change
   // @override
@@ -203,23 +202,20 @@ class GenogramController<E> extends BaseGraphController<E> {
       return _spousesCache[personId]!;
     }
 
-    // Use a linked map to preserve insertion order while avoiding duplicates
+    // Use a linked map to preserve insertion order while deduplicating.
+    // Order matters: the first spouse in spousesProvider is placed to the LEFT
+    // of the husband when there are two or more spouses (symmetric layout).
     final Map<String, Node<E>> spouseMap = {};
 
-    // Method 1: Direct approach — iterate spouseIds in their declared order so
-    // the first spouse is always at index 0 (used for left/right placement).
+    // Method 1: Direct — iterate spouseIds in their declared order
     final spouseIds = spousesProvider(data) ?? [];
     for (final spouseId in spouseIds) {
-      try {
-        final node =
-            nodes.firstWhere((n) => idProvider(n.data) == spouseId);
-        spouseMap[spouseId] = node;
-      } catch (_) {
-        // Spouse node not found — skip
-      }
+      final node =
+          nodes.where((n) => idProvider(n.data) == spouseId).firstOrNull;
+      if (node != null) spouseMap[spouseId] = node;
     }
 
-    // Method 2: Reverse lookup — add any spouses not declared on this person
+    // Method 2: Reverse lookup — add spouses not declared on this person
     for (final potentialSpouse in nodes) {
       final potentialId = idProvider(potentialSpouse.data);
       if (potentialId == personId) continue;
@@ -359,11 +355,11 @@ class GenogramController<E> extends BaseGraphController<E> {
 
       // Handle male nodes - include the man and all his spouses in the group
       if (isMale(node.data)) {
-        // Add the male node first (may be moved to index 1 below)
+        // Add the male node first
         coupleGroup.add(node);
         laidOut.add(node);
 
-        // Get all spouses in spousesProvider order (order matters for placement)
+        // Get all spouses, regardless of whether they've been positioned
         final List<Node<E>> spouses = getSpouseList(node.data);
 
         // For any spouse that has been positioned already, remove from laidOut
@@ -372,15 +368,15 @@ class GenogramController<E> extends BaseGraphController<E> {
           laidOut.remove(spouse);
         }
 
+        // With 2+ spouses: put the first spouse on the LEFT of the husband for
+        // a symmetric layout — Wife1 — Husband — Wife2 — Wife3 ...
+        // With a single spouse: keep the standard [Husband, Wife] order.
         if (spouses.length >= 2) {
-          // Two or more spouses: place first wife on the LEFT of husband,
-          // remaining wives on the RIGHT.  Layout: [W1, H, W2, W3, ...]
-          coupleGroup.insert(0, spouses.first);
+          coupleGroup.insert(0, spouses.first); // first wife to the LEFT
           laidOut.add(spouses.first);
-          coupleGroup.addAll(spouses.sublist(1));
+          coupleGroup.addAll(spouses.sublist(1)); // remaining wives to the RIGHT
           laidOut.addAll(spouses.sublist(1));
         } else {
-          // Single spouse: standard [H, W] layout (wife to the right)
           coupleGroup.addAll(spouses);
           laidOut.addAll(spouses);
         }
@@ -436,22 +432,21 @@ class GenogramController<E> extends BaseGraphController<E> {
         levelEdges[level] = orientation == GraphOrientation.topToBottom ? x : y;
       }
 
-      // Calculate the total width or height needed for this couple group.
-      // Couples use spouseSpacing; the outer sibling level uses spacing.
+      // Calculate the total width or height needed for this couple group
       final int groupCount = coupleGroup.length;
-      final double coupleGap = groupCount > 1 ? spouseSpacing : spacing;
+      final double groupSpacing = groupCount > 1 ? spouseSpacing : spacing;
       final double groupSize = groupCount *
               (orientation == GraphOrientation.topToBottom
                   ? boxSize.width
                   : boxSize.height) +
-          (groupCount - 1) * coupleGap;
+          (groupCount - 1) * groupSpacing;
 
       // Position each person in the couple group in a row or column depending on orientation
       for (int i = 0; i < groupCount; i++) {
         final double offset = i *
             (orientation == GraphOrientation.topToBottom
-                ? boxSize.width + coupleGap
-                : boxSize.height + coupleGap);
+                ? boxSize.width + groupSpacing
+                : boxSize.height + groupSpacing);
 
         if (orientation == GraphOrientation.topToBottom) {
           final double nodeX = x + offset;
