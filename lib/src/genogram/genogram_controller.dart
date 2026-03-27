@@ -55,6 +55,7 @@ class GenogramController<E> extends BaseGraphController<E> {
   /// [spousesProvider]: Function to extract spouse IDs from a data item
   /// [genderProvider]: Function to determine gender (0=male, 1=female) of a data item
   /// [orientation]: Initial layout orientation (default: topToBottom)
+  /// [spouseSpacing]: Spacing between a husband and wife (defaults to [spacing])
   GenogramController({
     required super.items,
     super.boxSize = GenogramConstants.defaultBoxSize,
@@ -66,10 +67,15 @@ class GenogramController<E> extends BaseGraphController<E> {
     required this.motherProvider,
     required this.spousesProvider,
     required this.genderProvider,
+    double? spouseSpacing,
   }) {
+    this.spouseSpacing = spouseSpacing ?? spacing;
     // Calculate initial positions after construction
     calculatePosition();
   }
+
+  /// Spacing between spouses in a couple group (defaults to [spacing])
+  late double spouseSpacing;
 
   /// Clears all caches when items change
   // @override
@@ -430,20 +436,22 @@ class GenogramController<E> extends BaseGraphController<E> {
         levelEdges[level] = orientation == GraphOrientation.topToBottom ? x : y;
       }
 
-      // Calculate the total width or height needed for this couple group
+      // Calculate the total width or height needed for this couple group.
+      // Couples use spouseSpacing; the outer sibling level uses spacing.
       final int groupCount = coupleGroup.length;
+      final double coupleGap = groupCount > 1 ? spouseSpacing : spacing;
       final double groupSize = groupCount *
               (orientation == GraphOrientation.topToBottom
                   ? boxSize.width
                   : boxSize.height) +
-          (groupCount - 1) * spacing;
+          (groupCount - 1) * coupleGap;
 
       // Position each person in the couple group in a row or column depending on orientation
       for (int i = 0; i < groupCount; i++) {
         final double offset = i *
             (orientation == GraphOrientation.topToBottom
-                ? boxSize.width + spacing
-                : boxSize.height + spacing);
+                ? boxSize.width + coupleGap
+                : boxSize.height + coupleGap);
 
         if (orientation == GraphOrientation.topToBottom) {
           final double nodeX = x + offset;
