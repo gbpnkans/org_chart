@@ -42,6 +42,10 @@ abstract class BaseGraph<E> extends StatefulWidget {
   final ZoomConfig? zoomConfig;
   final FocusNode? focusNode;
 
+  /// Called when the user double-taps the canvas background.
+  /// [canvasPosition] is in canvas (node) coordinates — no conversion needed.
+  final void Function(Offset canvasPosition)? onCanvasDoubleTap;
+
   BaseGraph({
     super.key,
     required this.controller,
@@ -63,6 +67,7 @@ abstract class BaseGraph<E> extends StatefulWidget {
     this.keyboardConfig,
     this.zoomConfig,
     this.focusNode,
+    this.onCanvasDoubleTap,
   }) : linePaint = linePaint ??
             (Paint()
               ..color = Colors.black
@@ -135,7 +140,24 @@ abstract class BaseGraphState<E, T extends BaseGraph<E>> extends State<T> {
             height: size.height,
             child: Stack(
               clipBehavior: Clip.none,
-              children: buildGraphElements(context),
+              children: [
+                // Transparent full-canvas layer that captures double-taps.
+                // Being the FIRST child it sits below edges and nodes, so it
+                // never blocks node interactions. localPosition is already in
+                // canvas coordinates because this widget lives inside the
+                // CustomInteractiveViewer's transform.
+                if (widget.onCanvasDoubleTap != null)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTapDown: (d) =>
+                          widget.onCanvasDoubleTap!(d.localPosition),
+                      // Absorb the onDoubleTap so the recogniser stays active
+                      onDoubleTap: () {},
+                    ),
+                  ),
+                ...buildGraphElements(context),
+              ],
             ),
           ),
         ),

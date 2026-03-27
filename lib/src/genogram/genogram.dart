@@ -40,6 +40,7 @@ class Genogram<E> extends BaseGraph<E> {
     super.keyboardConfig,
     super.zoomConfig,
     super.focusNode,
+    super.onCanvasDoubleTap,
     this.edgeConfig = const GenogramEdgeConfig(),
     this.marriageStatusProvider,
     this.onDrop,
