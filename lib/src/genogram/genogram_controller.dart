@@ -550,16 +550,16 @@ class GenogramController<E> extends BaseGraphController<E> {
       return totalSize;
     }
 
-    // Prioritize processing male nodes first among roots
+    // Sort roots male-first / alphabetical as the base order, then reorder so
+    // that families connected by marriage are placed adjacent to each other.
+    // This is the primary mechanism for reducing long crossing marriage lines.
     List<Node<E>> sortedRoots = [...roots];
     sortedRoots.sort((a, b) {
-      // Males come first
       if (isMale(a.data) && !isMale(b.data)) return -1;
       if (!isMale(a.data) && isMale(b.data)) return 1;
-
-      // Otherwise sort by ID for consistency
       return idProvider(a.data).compareTo(idProvider(b.data));
     });
+    sortedRoots = _orderRootsByConnectivity(sortedRoots);
 
     // Process each root node (individuals with no parents)
     double currentPos = minPos; // Start with minimum position value
@@ -583,13 +583,18 @@ class GenogramController<E> extends BaseGraphController<E> {
     }
   }
 
-  /// Sorts children by sibling groups to keep children of the same parents together
+  /// Sorts children by sibling groups to keep children of the same parents together,
+  /// with a secondary sort by the x-position of already-positioned spouses to
+  /// reduce marriage-line crossings.
   ///
   /// This method organizes children in a logical order:
   /// 1. Children of the husband (male in couple) come first
   /// 2. Children with the same mother are grouped together
-  /// 3. Children are ordered based on their mother's position in the couple
-  /// 4. Children without a specified mother come before those with mothers
+  /// 3. Children are ordered based on their mother's actual x-position in the couple group
+  /// 4. Within the same sibling group, children whose spouses are already positioned
+  ///    to the left are placed leftmost — this shortens marriage lines and reduces
+  ///    the chance of crossing parent-child lines from other families
+  /// 5. Children without a specified mother come before those with mothers
   ///
   /// [children]: List of child nodes to sort
   /// [coupleGroup]: List of parent nodes forming a family unit
@@ -603,55 +608,188 @@ class GenogramController<E> extends BaseGraphController<E> {
       if (husband != null) {
         final String husbandId = idProvider(husband.data);
 
-        // Get all wives/spouses in the order they appear in the couple group
-        final List<String> spouseIds = coupleGroup
+        // Get all wives ordered by their actual x-position (left to right).
+        // Using actual positions rather than list indices is more robust when
+        // the couple group has been shifted or reordered during layout.
+        final List<Node<E>> wives = coupleGroup
             .where((node) => !isMale(node.data))
-            .map((node) => idProvider(node.data))
-            .toList();
+            .toList()
+          ..sort((w1, w2) => w1.position.dx.compareTo(w2.position.dx));
+        final List<String> spouseIds =
+            wives.map((node) => idProvider(node.data)).toList();
 
         // Check if each child belongs to the husband
         final bool aIsHusbandChild = fatherProvider(a.data) == husbandId;
         final bool bIsHusbandChild = fatherProvider(b.data) == husbandId;
 
         if (aIsHusbandChild && bIsHusbandChild) {
-          // Both are husband's children, now check mother
+          // Both are husband's children — group by mother
           final String? aMotherId = motherProvider(a.data);
           final String? bMotherId = motherProvider(b.data);
 
-          // If either has no mother, those come first
+          // Children without a recorded mother come first (fewer connections = less crossing)
           if (aMotherId == null && bMotherId != null) return -1;
           if (aMotherId != null && bMotherId == null) return 1;
-          if (aMotherId == null && bMotherId == null) return 0;
+          if (aMotherId == null && bMotherId == null) {
+            // Same group (no mother) — use spouse position as tiebreaker
+            return _compareBySpouseX(a, b);
+          }
 
-          // Both have mothers, sort by the mother's position in spouse list
+          // Both have mothers — sort by the mother's left-to-right position
           final int aMotherIndex = spouseIds.indexOf(aMotherId!);
           final int bMotherIndex = spouseIds.indexOf(bMotherId!);
 
-          // If mother is in spouse list, sort by their order
           if (aMotherIndex != -1 && bMotherIndex != -1) {
-            return aMotherIndex - bMotherIndex;
+            if (aMotherIndex != bMotherIndex) return aMotherIndex - bMotherIndex;
+            // Same mother → use spouse position as tiebreaker
+            return _compareBySpouseX(a, b);
           }
 
-          // If one mother is in spouse list but other isn't
           if (aMotherIndex != -1) return -1;
           if (bMotherIndex != -1) return 1;
+
+          // Both mothers outside couple group — use spouse position as tiebreaker
+          return _compareBySpouseX(a, b);
         }
 
-        // If only one is husband's child, put it first
+        // Only one is the husband's child — husband's child comes first
         if (aIsHusbandChild && !bIsHusbandChild) return -1;
         if (!aIsHusbandChild && bIsHusbandChild) return 1;
       }
 
-      // Default fallback: sort by parent combinations as before
+      // Default fallback: sort by parent combinations, then spouse position
       final aFather = fatherProvider(a.data);
       final bFather = fatherProvider(b.data);
       final aMother = motherProvider(a.data);
       final bMother = motherProvider(b.data);
 
-      // Compare parent combinations
       final aCombo = '${aFather ?? ""}:${aMother ?? ""}';
       final bCombo = '${bFather ?? ""}:${bMother ?? ""}';
-      return aCombo.compareTo(bCombo);
+      final comboResult = aCombo.compareTo(bCombo);
+      if (comboResult != 0) return comboResult;
+
+      return _compareBySpouseX(a, b);
     });
+  }
+
+  /// Compares two nodes by the average x-position of their already-positioned spouses.
+  ///
+  /// Returns negative if [a]'s spouses are further left than [b]'s, positive if
+  /// further right, and 0 if neither has positioned spouses yet.
+  /// Placing children with left-side spouses to the left of their sibling group
+  /// shortens marriage lines and reduces crossings with parent-child lines.
+  int _compareBySpouseX(Node<E> a, Node<E> b) {
+    final double? aX = _averagePositionedSpouseX(a);
+    final double? bX = _averagePositionedSpouseX(b);
+    if (aX != null && bX != null) return aX.compareTo(bX);
+    if (aX != null) return -1; // a has a positioned spouse; put it first (left)
+    if (bX != null) return 1;  // b has a positioned spouse; put it first (left)
+    return 0;
+  }
+
+  /// Returns the average x-position of already-positioned spouses of [node],
+  /// or null if none of the node's spouses have been positioned yet.
+  ///
+  /// A node is considered "positioned" when its x-coordinate is greater than zero,
+  /// since the layout always places nodes at x >= spacing * 2 > 0.
+  double? _averagePositionedSpouseX(Node<E> node) {
+    final List<double> xs = getSpouseList(node.data)
+        .where((s) => s.position.dx > 0)
+        .map((s) => s.position.dx)
+        .toList();
+    if (xs.isEmpty) return null;
+    return xs.reduce((a, b) => a + b) / xs.length;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Root ordering: place connected families adjacent to minimise crossings
+  // ---------------------------------------------------------------------------
+
+  /// Orders root nodes so that families linked by marriage are placed next to
+  /// each other. This is the primary technique for reducing the long horizontal
+  /// marriage lines that cross parent-child connectors from intermediate families.
+  ///
+  /// Algorithm (greedy nearest-neighbour):
+  /// 1. Pre-compute the "family member" set for every root — all people reachable
+  ///    via parent-child or spouse edges from that root.
+  /// 2. Start with the first root (males before females, then alphabetical).
+  /// 3. At each step pick the unplaced root with the most marriage connections
+  ///    to any already-placed root.
+  /// 4. Unconnected roots are appended in the original order.
+  List<Node<E>> _orderRootsByConnectivity(List<Node<E>> roots) {
+    if (roots.length <= 2) return roots; // Trivial — nothing to reorder
+
+    // Pre-compute family member sets (BFS over children + spouses)
+    final Map<String, Set<String>> familyOf = {
+      for (final r in roots) idProvider(r.data): _getFamilyMembers(r),
+    };
+
+    // Count bi-directional marriage links between two family sets
+    int marriagesBetween(Set<String> fA, Set<String> fB) {
+      int count = 0;
+      for (final id in fA) {
+        try {
+          final n = nodes.firstWhere((n) => idProvider(n.data) == id);
+          count += (spousesProvider(n.data) ?? []).where(fB.contains).length;
+        } catch (_) {}
+      }
+      return count;
+    }
+
+    final List<Node<E>> ordered = [roots.first];
+    final Set<String> placed = {idProvider(roots.first.data)};
+    final List<Node<E>> remaining = roots.skip(1).toList();
+
+    while (remaining.isNotEmpty) {
+      int bestScore = -1;
+      int bestIdx = 0;
+
+      for (int i = 0; i < remaining.length; i++) {
+        final candidateId = idProvider(remaining[i].data);
+        int score = 0;
+        for (final placedId in placed) {
+          score += marriagesBetween(familyOf[placedId]!, familyOf[candidateId]!);
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+
+      final next = remaining.removeAt(bestIdx);
+      ordered.add(next);
+      placed.add(idProvider(next.data));
+    }
+
+    return ordered;
+  }
+
+  /// Returns all people reachable from [root] through parent-child or spouse
+  /// edges (i.e. the entire connected family sub-graph). Used to detect whether
+  /// two root families share marriage connections.
+  Set<String> _getFamilyMembers(Node<E> root) {
+    final Set<String> visited = {};
+    final Queue<String> queue = Queue()..add(idProvider(root.data));
+
+    while (queue.isNotEmpty) {
+      final id = queue.removeFirst();
+      if (!visited.add(id)) continue; // already seen
+
+      try {
+        final node = nodes.firstWhere((n) => idProvider(n.data) == id);
+        // Traverse children
+        for (final child in getChildren([node])) {
+          final cid = idProvider(child.data);
+          if (!visited.contains(cid)) queue.add(cid);
+        }
+        // Traverse spouses
+        for (final spouse in getSpouseList(node.data)) {
+          final sid = idProvider(spouse.data);
+          if (!visited.contains(sid)) queue.add(sid);
+        }
+      } catch (_) {}
+    }
+
+    return visited;
   }
 }
