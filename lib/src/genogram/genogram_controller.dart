@@ -85,6 +85,9 @@ class GenogramController<E> extends BaseGraphController<E> {
   /// Cache for generation level calculations
   final Map<String, int> _levelCache = {};
 
+  /// Cache for blood-descendant ID sets (populated during layout)
+  final Map<String, Set<String>> _bloodDescCache = {};
+
   /// Spacing between spouses in a couple group
   late double spouseSpacing;
 
@@ -140,6 +143,7 @@ class GenogramController<E> extends BaseGraphController<E> {
     _parentsCache.clear();
     _spousesCache.clear();
     _levelCache.clear();
+    _bloodDescCache.clear();
   }
 
   @override
@@ -550,6 +554,13 @@ class GenogramController<E> extends BaseGraphController<E> {
       sortChildrenBySiblingGroups(children, coupleGroup,
           referencePos: referencePos);
 
+      // Apply connectivity-based sibling ordering: reorder children so that
+      // those whose descendant subtrees share cross-sibling marriages are placed
+      // adjacent, eliminating the "family crossing other families" pattern.
+      // This is the same greedy nearest-neighbour used for root ordering, but
+      // applied recursively at every generation level.
+      children = _orderSiblingsByConnectivity(children);
+
       if (children.isEmpty) {
         levelEdges[level] = orientation == GraphOrientation.topToBottom
             ? x + groupSize
@@ -780,6 +791,129 @@ class GenogramController<E> extends BaseGraphController<E> {
         .toList();
     if (values.isEmpty) return null;
     return values.reduce((a, b) => a + b) / values.length;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sibling connectivity ordering (applied at every generation)
+  // ---------------------------------------------------------------------------
+
+  /// Orders a list of siblings (children of the same couple) so that those
+  /// whose **descendant subtrees** share cross-sibling marriage connections are
+  /// placed adjacent, eliminating the "one family's lines crossing another
+  /// family's space" pattern.
+  ///
+  /// ## Why this is needed
+  ///
+  /// The barycenter heuristic in [sortChildrenBySiblingGroups] and
+  /// `_compareBySpousePos` only considers a node's **direct** spouses.  When
+  /// the cross-family marriage is at a deeper generation (e.g. a grandchild of
+  /// Son A marries a grandchild of Son B), sorting Son A vs Son B by their
+  /// own spouses gives a neutral (unchanged) result — Son A's wife and Son B's
+  /// wife are both internal to the family and provide no signal.  Son A and
+  /// Son B therefore remain in whatever arbitrary order the API returned them,
+  /// and Son C may end up between them, causing the grandchild marriage bar to
+  /// span the full width of Son C's family.
+  ///
+  /// ## Algorithm
+  ///
+  /// This is the same greedy nearest-neighbour algorithm used by
+  /// [_orderRootsByConnectivity], but applied to **sibling subtrees** at
+  /// every generation rather than only to top-level root families.
+  ///
+  /// 1. For each sibling, collect its *blood-descendant* IDs (via child edges
+  ///    only — spouses who joined via marriage are excluded so that marriages
+  ///    between the two groups are counted exactly once).
+  /// 2. Count the number of spouse connections between every pair of sibling
+  ///    blood-descendant sets.
+  /// 3. Start with the first sibling (preserving the primary-sort order from
+  ///    [sortChildrenBySiblingGroups]).
+  /// 4. At each step, pick the unplaced sibling with the most connections to
+  ///    any already-placed sibling.  Ties are broken by the original index
+  ///    (stable).
+  /// 5. Siblings with no cross connections are appended in their original order.
+  ///
+  /// Result: siblings whose subtrees share marriages end up adjacent, so the
+  /// connecting marriage bar spans only the gap between the two subtrees rather
+  /// than crossing intervening siblings.
+  List<Node<E>> _orderSiblingsByConnectivity(List<Node<E>> siblings) {
+    if (siblings.length <= 2) return siblings; // trivial, nothing to reorder
+
+    // Pre-compute blood-descendant sets (cached across comparisons)
+    final List<Set<String>> descSets = siblings
+        .map((s) => _collectBloodDescendantIds(s))
+        .toList();
+
+    // Count spouse connections from setA members to setB members
+    int connectionsBetween(Set<String> setA, Set<String> setB) {
+      int count = 0;
+      for (final id in setA) {
+        final n = nodes.where((n) => idProvider(n.data) == id).firstOrNull;
+        if (n == null) continue;
+        count +=
+            (spousesProvider(n.data) ?? []).where(setB.contains).length;
+      }
+      return count;
+    }
+
+    // Greedy nearest-neighbour
+    final List<int> ordered = [0];
+    final Set<int> placed = {0};
+    final List<int> remaining =
+        List.generate(siblings.length - 1, (i) => i + 1);
+
+    while (remaining.isNotEmpty) {
+      int bestScore = -1;
+      int bestIdx = 0;
+
+      for (int i = 0; i < remaining.length; i++) {
+        int score = 0;
+        for (final p in placed) {
+          score += connectionsBetween(descSets[p], descSets[remaining[i]]);
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+
+      ordered.add(remaining[bestIdx]);
+      placed.add(remaining[bestIdx]);
+      remaining.removeAt(bestIdx);
+    }
+
+    return ordered.map((i) => siblings[i]).toList();
+  }
+
+  /// Returns the IDs of all blood descendants of [node]: the node itself plus
+  /// all nodes reachable via parent→child edges (NOT spouse edges).
+  ///
+  /// Spouse edges are excluded so that cross-family marriages counted in
+  /// [_orderSiblingsByConnectivity] are attributed to exactly one side —
+  /// avoiding double-counting when the same marriage appears in both subtrees.
+  ///
+  /// Results are cached in [_bloodDescCache] which is cleared by
+  /// [_clearCaches] at the start of each [calculatePosition] call.
+  Set<String> _collectBloodDescendantIds(Node<E> node) {
+    final String rootId = idProvider(node.data);
+    if (_bloodDescCache.containsKey(rootId)) return _bloodDescCache[rootId]!;
+
+    final Set<String> ids = {};
+    final Queue<String> queue = Queue()..add(rootId);
+
+    while (queue.isNotEmpty) {
+      final id = queue.removeFirst();
+      if (!ids.add(id)) continue;
+
+      final n = nodes.where((n) => idProvider(n.data) == id).firstOrNull;
+      if (n == null) continue;
+      for (final child in getChildren([n])) {
+        final cid = idProvider(child.data);
+        if (!ids.contains(cid)) queue.add(cid);
+      }
+    }
+
+    _bloodDescCache[rootId] = ids;
+    return ids;
   }
 
   // ---------------------------------------------------------------------------

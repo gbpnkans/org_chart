@@ -64,6 +64,33 @@ preventing it from crossing siblings or their parent-child lines.
 
 ---
 
+## Sibling Connectivity Ordering (every generation)
+
+The barycenter tiebreaker `_compareBySpousePos` only examines a node's
+**direct** spouses.  When the cross-family marriage is at a deeper
+generation (grandchild A marries grandchild B), sorting their parents
+(Son A and Son B) by their own spouses gives a neutral result — both use
+`referencePos` and their order is unchanged.  Son C can end up between
+Son A and Son B, causing the grandchild marriage bar to span Son C's
+entire subtree.
+
+`_orderSiblingsByConnectivity` fixes this by applying the same greedy
+nearest-neighbour algorithm to **every set of siblings**, not just to
+top-level roots:
+
+1. For each sibling, collect its **blood-descendant** ID set (children,
+   grandchildren, … following child edges only, never spouse edges).
+2. Count cross-sibling marriage connections between every pair of
+   blood-descendant sets.
+3. Use greedy nearest-neighbour to order siblings so those with
+   cross-connections are placed adjacent.
+
+The result: Son A and Son B end up next to each other regardless of how
+deep the connecting marriage is, so the marriage bar spans only the gap
+between their subtrees rather than crossing Son C.
+
+---
+
 ## Alternating Sweeps
 
 A single top-down pass cannot achieve the best ordering because when
@@ -124,8 +151,10 @@ typical number of root families.
 | `sortChildrenBySiblingGroups` | `genogram_controller.dart` | Orders siblings: primary key = mother position (barycenter), secondary = external spouse position |
 | `_compareBySpousePos` | `genogram_controller.dart` | Spouse-position tiebreaker; falls back to `referencePos` when no spouse is positioned yet |
 | `_averageExternalSpousePos` | `genogram_controller.dart` | Returns average x (or y for leftToRight) of already-placed spouses |
+| `_orderSiblingsByConnectivity` | `genogram_controller.dart` | Greedy sibling ordering by blood-descendant cross-marriages; applied at every generation |
+| `_collectBloodDescendantIds` | `genogram_controller.dart` | BFS via child edges only to get blood-descendant ID set for one sibling |
 | `_orderRootsByConnectivity` | `genogram_controller.dart` | Greedy root ordering to minimise cross-family marriage bar length |
-| `_getFamilyMembers` | `genogram_controller.dart` | BFS to collect all people reachable from a root |
+| `_getFamilyMembers` | `genogram_controller.dart` | BFS (children + spouses) to collect all people reachable from a root |
 
 ---
 
