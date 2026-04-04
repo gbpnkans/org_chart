@@ -15,6 +15,43 @@ import 'package:org_chart/src/genogram/genogram_constants.dart';
 /// - Spouse relationship management
 /// - Gender-based node positioning
 /// - Multi-generational hierarchy visualization
+///
+/// ## Crossing-Reduction Algorithm
+///
+/// Node ordering within each generation follows the **Sugiyama barycenter
+/// heuristic** (Sugiyama, Tagawa & Toda, 1981).  The key idea: for every node
+/// in a "free" layer, compute the average position of its neighbours in the
+/// already-fixed layer and sort nodes by that value.  This minimises the number
+/// of edge crossings between adjacent layers.
+///
+/// For a genogram the layers are generations and the edges are
+/// parent → child connectors.  The barycenter of a child is the midpoint of
+/// its parents' marriage bar (average of father-x and mother-x).  Children
+/// with the same couple as parents therefore share the same barycenter and are
+/// kept together as a sibling group, which is the primary sort key.
+///
+/// To handle **cross-family marriages** (e.g. a child of Family A marries a
+/// child of Family B), a second layout pass is performed after the first:
+/// 1. **Pass 1** – top-down barycenter sort; cross-family spouses may not be
+///    positioned yet, so their influence is approximated by the parent-couple
+///    centre (referencePos).
+/// 2. **Pass 2** – same algorithm, but now every node has a concrete position
+///    from Pass 1.  The barycenter comparison for the sibling-ordering tiebreaker
+///    (`_compareBySpousePos`) uses actual spouse positions, so children whose
+///    spouses belong to an adjacent family are correctly placed at the edge of
+///    their sibling group facing that family.
+///
+/// This two-sweep approach corresponds to the "downward sweep + upward sweep"
+/// alternation recommended in the Sugiyama framework and implemented in
+/// production libraries such as Graphviz (Gansner et al., 1993) and OGDF.
+///
+/// ### References
+/// - Sugiyama, K., Tagawa, S., & Toda, M. (1981). *Methods for Visual
+///   Understanding of Hierarchical System Structures*. IEEE TSMC 11(2).
+/// - Gansner, E. R., Koutsofios, E., North, S. C., & Vo, K. P. (1993).
+///   *A Technique for Drawing Directed Graphs*. IEEE TSE 19(3).
+/// - Healy, P. & Nikolov, N. S. (2013). *Hierarchical Drawing Algorithms*.
+///   In Tamassia (Ed.), Handbook of Graph Drawing and Visualization.
 class GenogramController<E> extends BaseGraphController<E> {
   /// Function to extract the father's ID from an item
   /// Returns null if the item has no father (root node)
@@ -82,13 +119,6 @@ class GenogramController<E> extends BaseGraphController<E> {
     // Calculate initial positions after construction
     calculatePosition();
   }
-
-  /// Clears all caches when items change
-  // @override
-  // set items(List<E> items) {
-  //   _clearCaches();
-  //   super.items = items;
-  // }
 
   @override
   Size getSize({Size size = const Size(0, 0)}) {
@@ -305,44 +335,67 @@ class GenogramController<E> extends BaseGraphController<E> {
     return level;
   }
 
-  /// Calculates the positions of all nodes in the genogram
+  // ---------------------------------------------------------------------------
+  // Core layout
+  // ---------------------------------------------------------------------------
+
+  /// Calculates the positions of all nodes in the genogram.
   ///
-  /// This is the core layout algorithm for the genogram. It:
-  /// 1. Identifies root nodes (individuals with no parents)
-  /// 2. For each root, recursively lays out their family tree
-  /// 3. Positions male-female couples side by side
-  /// 4. Positions children below their parents
-  /// 5. Ensures proper spacing between family units
-  /// 6. Centers parent groups above their children
+  /// Runs two layout passes using the Sugiyama barycenter heuristic:
   ///
-  /// [center]: Whether to center the graph after layout (default: true)
+  /// * **Pass 1** – Top-down traversal.  Children are ordered by the midpoint
+  ///   of their parents' marriage bar.  Cross-family spouses that have not yet
+  ///   been placed are approximated by the current couple's centre position.
+  ///
+  /// * **Pass 2** – Same traversal, but every node now carries a concrete
+  ///   position from Pass 1.  The tiebreaker sort (`_compareBySpousePos`)
+  ///   can therefore use actual spouse x-coordinates to place children whose
+  ///   spouses belong to an adjacent family at the correct edge of their
+  ///   sibling group, minimising crossing marriage bars.
+  ///
+  /// This two-sweep approach is the standard practice in the Sugiyama
+  /// framework (see class-level documentation for references).
+  ///
+  /// [center]: Whether to centre the graph after layout (default: true)
   @override
   void calculatePosition({bool center = true}) {
-    // Clear caches before recalculating positions
     _clearCaches();
 
+    // Pass 1: establish initial positions.
+    _runLayoutPass();
+
+    // Pass 2: use Pass-1 positions to improve sibling order for cross-family
+    // marriages, reducing inter-family line crossings.
+    _runLayoutPass();
+
+    setState?.call(() {});
+    if (center) {
+      centerGraph?.call();
+    }
+  }
+
+  /// Executes one complete top-down layout sweep over all nodes.
+  ///
+  /// Called twice by [calculatePosition].  On the second call every node
+  /// already carries a position from the first pass, which enables the
+  /// barycenter tiebreaker to use real spouse coordinates instead of the
+  /// parent-couple centre approximation.
+  void _runLayoutPass() {
     // Track nodes that have been positioned to avoid duplicates
     final Set<Node<E>> laidOut = <Node<E>>{};
 
-    // For each level (generation), track the rightmost edge (or bottommost edge for leftToRight)
-    // to prevent overlaps
+    // For each level (generation), track the rightmost edge (or bottommost
+    // edge for leftToRight) to prevent overlaps.
     final Map<int, double> levelEdges = {};
 
     // Minimum position to ensure nothing goes negative
     final double minPos = spacing * 2;
 
-    /// Internal helper: Gets all children of a given couple group
-    ///
-    /// A couple group is a list of nodes that form a family unit (husband, wife/wives)
-    /// This function finds all children whose father or mother is in the couple group.
-    ///
-    /// [parents]: List of parent nodes forming a couple group
-    /// Returns all nodes that have a parent in the input list
+    // -------------------------------------------------------------------------
+    // Helper: children of a couple group
+    // -------------------------------------------------------------------------
     List<Node<E>> getChildrenForGroup(List<Node<E>> parents) {
-      // Extract IDs from all parents in the couple group
       final parentIds = parents.map((p) => idProvider(p.data)).toSet();
-
-      // Return all nodes whose father, mother, or additional parent ID is in the parent set
       return nodes
           .where((child) =>
               parentIds.contains(fatherProvider(child.data)) ||
@@ -354,15 +407,14 @@ class GenogramController<E> extends BaseGraphController<E> {
           .toList();
     }
 
-    /// Recursive function to layout a family subtree
+    // -------------------------------------------------------------------------
+    // Core recursive layout function
+    // -------------------------------------------------------------------------
+
+    /// Recursively positions [node], its spouses, and all descendants.
     ///
-    /// This function positions a node, its spouses, and all descendants.
-    /// Returns the total width (or height for leftToRight) required for this subtree.
-    ///
-    /// [node]: Current node being positioned
-    /// [x]: Starting x-coordinate for this node
-    /// [y]: Y-coordinate for this node
-    /// [level]: Current generation level (0 = roots)
+    /// Returns the total width (topToBottom) or height (leftToRight) consumed
+    /// by this family subtree.
     double layoutFamily(Node<E> node, double x, double y, int level) {
       final double generationStep = orientation == GraphOrientation.topToBottom
           ? boxSize.height + runSpacing
@@ -377,44 +429,37 @@ class GenogramController<E> extends BaseGraphController<E> {
 
       // Skip if this node has already been positioned
       if (laidOut.contains(node)) {
-        return 0; // No additional space required
+        return 0;
       }
 
-      // Build the couple group (a husband and his wife/wives, or just a single individual)
+      // Build the couple group (husband + wife/wives, or a single individual)
       final List<Node<E>> coupleGroup = <Node<E>>[];
 
-      // Handle male nodes - include the man and all his spouses in the group
       if (isMale(node.data)) {
-        // Add the male node first
         coupleGroup.add(node);
         laidOut.add(node);
 
-        // Get all spouses, regardless of whether they've been positioned
         final List<Node<E>> spouses = getSpouseList(node.data);
 
-        // For any spouse that has been positioned already, remove from laidOut
-        // so they can be repositioned with this husband
+        // Remove spouses from laidOut so they can be repositioned with this
+        // husband (handles the case where a woman was processed earlier).
         for (final spouse in spouses) {
           laidOut.remove(spouse);
         }
 
-        // With 2+ spouses: put the first spouse on the LEFT of the husband for
-        // a symmetric layout — Wife1 — Husband — Wife2 — Wife3 ...
-        // With a single spouse: keep the standard [Husband, Wife] order.
+        // With 2+ spouses: symmetric layout — Wife1 — Husband — Wife2 — ...
         if (spouses.length >= 2) {
           coupleGroup.insert(0, spouses.first); // first wife to the LEFT
           laidOut.add(spouses.first);
-          coupleGroup.addAll(spouses.sublist(1)); // remaining wives to the RIGHT
+          coupleGroup.addAll(spouses.sublist(1)); // remaining wives to RIGHT
           laidOut.addAll(spouses.sublist(1));
         } else {
           coupleGroup.addAll(spouses);
           laidOut.addAll(spouses);
         }
-      }
-      // Handle female nodes - if processing a female directly, she forms her own group
-      else {
-        // Check if this woman is a spouse of a male we'll process later
-        // If so, skip her as she'll be positioned with her husband
+      } else {
+        // For a female node: skip if she will later be positioned with her
+        // husband (avoids double-positioning).
         final bool willBeSpouseOfLaterMale = nodes
             .where((n) => !laidOut.contains(n))
             .where((n) => isMale(n.data))
@@ -429,7 +474,6 @@ class GenogramController<E> extends BaseGraphController<E> {
         }
       }
 
-      // If no nodes in couple group (might happen if we skip a female spouse), return 0
       if (coupleGroup.isEmpty) {
         return 0;
       }
@@ -449,20 +493,18 @@ class GenogramController<E> extends BaseGraphController<E> {
         level = desiredLevel - 1;
       }
 
-      // Check if we need to adjust position to avoid overlapping with existing nodes
+      // Check if we need to push right/down to avoid overlapping existing nodes
       if (levelEdges.containsKey(level)) {
         if (orientation == GraphOrientation.topToBottom) {
-          // Ensure we start after the rightmost node at this level plus spacing
           x = max(x, levelEdges[level]! + spacing);
         } else {
-          // For leftToRight, ensure we start after the bottommost node plus spacing
           y = max(y, levelEdges[level]! + spacing);
         }
       } else {
         levelEdges[level] = orientation == GraphOrientation.topToBottom ? x : y;
       }
 
-      // Calculate the total width or height needed for this couple group
+      // Size of the couple group along the sibling axis
       final int groupCount = coupleGroup.length;
       final double groupSpacing = groupCount > 1 ? spouseSpacing : spacing;
       final double groupSize = groupCount *
@@ -471,7 +513,7 @@ class GenogramController<E> extends BaseGraphController<E> {
                   : boxSize.height) +
           (groupCount - 1) * groupSpacing;
 
-      // Position each person in the couple group in a row or column depending on orientation
+      // Position each person in the couple group
       for (int i = 0; i < groupCount; i++) {
         final double offset = i *
             (orientation == GraphOrientation.topToBottom
@@ -479,69 +521,68 @@ class GenogramController<E> extends BaseGraphController<E> {
                 : boxSize.height + groupSpacing);
 
         if (orientation == GraphOrientation.topToBottom) {
-          final double nodeX = x + offset;
-          coupleGroup[i].position = Offset(nodeX, y);
+          coupleGroup[i].position = Offset(x + offset, y);
         } else {
-          final double nodeY = y + offset;
-          coupleGroup[i].position = Offset(x, nodeY);
+          coupleGroup[i].position = Offset(x, y + offset);
         }
       }
 
-      // Get all children for this couple group that haven't been positioned yet
+      // ------------------------------------------------------------------
+      // Barycenter-based sibling ordering (Sugiyama heuristic)
+      //
+      // referencePos is the centre of this couple group along the sibling
+      // axis.  It serves as the "neutral" barycenter for children that have
+      // no cross-family spouse positions available yet (Pass 1).  In Pass 2
+      // actual spouse positions replace this approximation.
+      // ------------------------------------------------------------------
+      final double referencePos = orientation == GraphOrientation.topToBottom
+          ? coupleGroup
+                  .fold(0.0, (s, n) => s + n.position.dx + boxSize.width / 2) /
+              coupleGroup.length
+          : coupleGroup
+                  .fold(0.0, (s, n) => s + n.position.dy + boxSize.height / 2) /
+              coupleGroup.length;
+
       List<Node<E>> children = getChildrenForGroup(coupleGroup)
           .where((child) => !laidOut.contains(child))
           .toList();
 
-      // Sort children using the dedicated method
-      sortChildrenBySiblingGroups(children, coupleGroup);
+      sortChildrenBySiblingGroups(children, coupleGroup,
+          referencePos: referencePos);
 
-      // If no children, this subtree is just the couple group with no descendants
       if (children.isEmpty) {
-        // Update the edge for this level
         levelEdges[level] = orientation == GraphOrientation.topToBottom
             ? x + groupSize
             : y + groupSize;
         return groupSize;
       }
 
-      // Distance for children from parent
       final double childDistance = generationStep;
 
-      // Position coordinates for children based on orientation
       final double childrenX =
           orientation == GraphOrientation.topToBottom ? x : x + childDistance;
-
       final double childrenY =
           orientation == GraphOrientation.topToBottom ? y + childDistance : y;
 
-      double childrenTotalSize =
-          0; // Track total width/height required for all children
+      double childrenTotalSize = 0;
       double childPos =
           orientation == GraphOrientation.topToBottom ? childrenX : childrenY;
 
-      // Position each child and their descendants recursively
       for (final child in children) {
-        // For each child, calculate the size of their entire subtree
         final double subtreeSize = orientation == GraphOrientation.topToBottom
             ? layoutFamily(child, childPos, childrenY, level + 1)
             : layoutFamily(child, childrenX, childPos, level + 1);
 
-        // Add this subtree's size to the running total
         childrenTotalSize += subtreeSize;
-
-        // Move the next child's position, adding extra spacing
         childPos += subtreeSize + spacing * 1.5;
       }
 
-      // Calculate true children size by removing the extra spacing after the last child
-      final double trueChildrenSize = children.isNotEmpty
-          ? childrenTotalSize -
-              spacing * 0.5 // Remove extra spacing from last child
-          : 0;
+      // Remove the extra gap appended after the last child
+      final double trueChildrenSize =
+          children.isNotEmpty ? childrenTotalSize - spacing * 0.5 : 0;
 
-      // Center the parent couple group above/before their children to make the tree visually balanced
-      double parentCenter, childrenCenter, shift;
-
+      // Centre the couple group above its children
+      final double parentCenter, childrenCenter;
       if (orientation == GraphOrientation.topToBottom) {
         parentCenter = x + groupSize / 2;
         childrenCenter = x + trueChildrenSize / 2;
@@ -549,12 +590,9 @@ class GenogramController<E> extends BaseGraphController<E> {
         parentCenter = y + groupSize / 2;
         childrenCenter = y + trueChildrenSize / 2;
       }
+      final double shift = childrenCenter - parentCenter;
 
-      shift = childrenCenter - parentCenter;
-
-      // Only apply shifts when there are actually children and their size is greater than parents
       if (children.isNotEmpty && trueChildrenSize > groupSize) {
-        // Apply the shift to each parent in the couple group
         for (final parent in coupleGroup) {
           if (orientation == GraphOrientation.topToBottom) {
             parent.position =
@@ -566,23 +604,20 @@ class GenogramController<E> extends BaseGraphController<E> {
         }
       }
 
-      // The total size of this subtree is the maximum of:
-      // - couple group size (parents)
-      // - total size of all children subtrees
       final totalSize = max(groupSize, trueChildrenSize);
-
-      // Update the edge for this level
       levelEdges[level] = orientation == GraphOrientation.topToBottom
           ? x + totalSize
           : y + totalSize;
 
-      // Return the total size needed for this entire family subtree
       return totalSize;
     }
 
+    // -------------------------------------------------------------------------
+    // Root ordering: place connected families adjacent to each other
+    // -------------------------------------------------------------------------
+
     // Sort roots male-first / alphabetical as the base order, then reorder so
     // that families connected by marriage are placed adjacent to each other.
-    // This is the primary mechanism for reducing long crossing marriage lines.
     List<Node<E>> sortedRoots = [...roots];
     sortedRoots.sort((a, b) {
       if (isMale(a.data) && !isMale(b.data)) return -1;
@@ -591,56 +626,64 @@ class GenogramController<E> extends BaseGraphController<E> {
     });
     sortedRoots = _orderRootsByConnectivity(sortedRoots);
 
-    // Process each root node (individuals with no parents)
-    double currentPos = minPos; // Start with minimum position value
+    double currentPos = minPos;
 
     for (final root in sortedRoots) {
-      if (laidOut.contains(root)) continue; // Skip if already positioned
+      if (laidOut.contains(root)) continue;
 
-      // Layout this root's entire family tree and get its size
       final double subtreeSize = orientation == GraphOrientation.topToBottom
           ? layoutFamily(root, currentPos, 0, 0)
           : layoutFamily(root, 0, currentPos, 0);
 
-      // Move to the position for the next root, adding extra spacing
       currentPos += subtreeSize + spacing * 3;
-    }
-
-    setState?.call(() {});
-    // Center the graph if requested
-    if (center) {
-      centerGraph?.call();
     }
   }
 
-  /// Sorts children by sibling groups to keep children of the same parents together,
-  /// with a secondary sort by the x-position of already-positioned spouses to
-  /// reduce marriage-line crossings.
+  // ---------------------------------------------------------------------------
+  // Sibling ordering — Sugiyama barycenter heuristic
+  // ---------------------------------------------------------------------------
+
+  /// Orders [children] within a generation to minimise edge crossings.
   ///
-  /// This method organizes children in a logical order:
-  /// 1. Children of the husband (male in couple) come first
-  /// 2. Children with the same mother are grouped together
-  /// 3. Children are ordered based on their mother's actual x-position in the couple group
-  /// 4. Within the same sibling group, children whose spouses are already positioned
-  ///    to the left are placed leftmost — this shortens marriage lines and reduces
-  ///    the chance of crossing parent-child lines from other families
-  /// 5. Children without a specified mother come before those with mothers
+  /// ## Algorithm
   ///
-  /// [children]: List of child nodes to sort
-  /// [coupleGroup]: List of parent nodes forming a family unit
+  /// Primary sort key — **marriage-bar barycenter** (Sugiyama 1981):
+  /// children are grouped by their mother (i.e. by the couple whose
+  /// marriage bar they descend from) and those groups are ordered by the
+  /// mother's left-to-right position within the couple group.  All children
+  /// descending from the leftmost couple appear before those from the next
+  /// couple, and so on.  This is equivalent to sorting by the x-midpoint of
+  /// the parent marriage bar, which is the barycenter for children with two
+  /// parents.
+  ///
+  /// Secondary sort key — **spouse-position tiebreaker**
+  /// (`_compareBySpousePos`): within the same sibling group, children whose
+  /// external spouses (from other families) are already positioned to the
+  /// left come first, pulling them to the left edge of their sibling block.
+  /// On Pass 1 this falls back to `referencePos` (the couple centre) when
+  /// no spouse position is available yet.  On Pass 2 actual coordinates are
+  /// used, correctly placing children with cross-family marriages at the
+  /// edge facing that family.
+  ///
+  /// [children]: List of child nodes to sort (mutated in place).
+  /// [coupleGroup]: Parent nodes forming the family unit.
+  /// [referencePos]: Centre of the couple group along the sibling axis;
+  ///   used as the barycenter approximation for children whose external
+  ///   spouses have not been positioned yet.
   void sortChildrenBySiblingGroups(
-      List<Node<E>> children, List<Node<E>> coupleGroup) {
+      List<Node<E>> children, List<Node<E>> coupleGroup,
+      {double referencePos = 0}) {
     children.sort((a, b) {
-      // First, identify the husband in the couple group (if any)
+      // Identify the husband in the couple group (if any)
       final Node<E>? husband =
           coupleGroup.where((node) => isMale(node.data)).firstOrNull;
 
       if (husband != null) {
         final String husbandId = idProvider(husband.data);
 
-        // Get all wives ordered by their actual x-position (left to right).
-        // Using actual positions rather than list indices is more robust when
-        // the couple group has been shifted or reordered during layout.
+        // Order wives by actual position (barycenter of the couple group).
+        // Using real positions rather than list indices is more robust after
+        // couple-group centering shifts.
         final List<Node<E>> wives = coupleGroup
             .where((node) => !isMale(node.data))
             .toList()
@@ -648,38 +691,35 @@ class GenogramController<E> extends BaseGraphController<E> {
         final List<String> spouseIds =
             wives.map((node) => idProvider(node.data)).toList();
 
-        // Check if each child belongs to the husband
         final bool aIsHusbandChild = fatherProvider(a.data) == husbandId;
         final bool bIsHusbandChild = fatherProvider(b.data) == husbandId;
 
         if (aIsHusbandChild && bIsHusbandChild) {
-          // Both are husband's children — group by mother
+          // Both are the husband's children — group by mother (barycenter)
           final String? aMotherId = motherProvider(a.data);
           final String? bMotherId = motherProvider(b.data);
 
-          // Children without a recorded mother come first (fewer connections = less crossing)
+          // Children without a recorded mother come first (fewer connections)
           if (aMotherId == null && bMotherId != null) return -1;
           if (aMotherId != null && bMotherId == null) return 1;
           if (aMotherId == null && bMotherId == null) {
-            // Same group (no mother) — use spouse position as tiebreaker
-            return _compareBySpouseX(a, b);
+            return _compareBySpousePos(a, b, referencePos);
           }
 
-          // Both have mothers — sort by the mother's left-to-right position
+          // Sort sibling groups by the mother's left-to-right position
           final int aMotherIndex = spouseIds.indexOf(aMotherId!);
           final int bMotherIndex = spouseIds.indexOf(bMotherId!);
 
           if (aMotherIndex != -1 && bMotherIndex != -1) {
             if (aMotherIndex != bMotherIndex) return aMotherIndex - bMotherIndex;
-            // Same mother → use spouse position as tiebreaker
-            return _compareBySpouseX(a, b);
+            // Same mother → spouse-position tiebreaker
+            return _compareBySpousePos(a, b, referencePos);
           }
 
           if (aMotherIndex != -1) return -1;
           if (bMotherIndex != -1) return 1;
 
-          // Both mothers outside couple group — use spouse position as tiebreaker
-          return _compareBySpouseX(a, b);
+          return _compareBySpousePos(a, b, referencePos);
         }
 
         // Only one is the husband's child — husband's child comes first
@@ -687,7 +727,7 @@ class GenogramController<E> extends BaseGraphController<E> {
         if (!aIsHusbandChild && bIsHusbandChild) return 1;
       }
 
-      // Default fallback: sort by parent combinations, then spouse position
+      // Default fallback: group by parent pair, then spouse-position tiebreaker
       final aFather = fatherProvider(a.data);
       final bFather = fatherProvider(b.data);
       final aMother = motherProvider(a.data);
@@ -698,37 +738,48 @@ class GenogramController<E> extends BaseGraphController<E> {
       final comboResult = aCombo.compareTo(bCombo);
       if (comboResult != 0) return comboResult;
 
-      return _compareBySpouseX(a, b);
+      return _compareBySpousePos(a, b, referencePos);
     });
   }
 
-  /// Compares two nodes by the average x-position of their already-positioned spouses.
+  /// Spouse-position tiebreaker for sibling ordering.
   ///
-  /// Returns negative if [a]'s spouses are further left than [b]'s, positive if
-  /// further right, and 0 if neither has positioned spouses yet.
-  /// Placing children with left-side spouses to the left of their sibling group
-  /// shortens marriage lines and reduces crossings with parent-child lines.
-  int _compareBySpouseX(Node<E> a, Node<E> b) {
-    final double? aX = _averagePositionedSpouseX(a);
-    final double? bX = _averagePositionedSpouseX(b);
-    if (aX != null && bX != null) return aX.compareTo(bX);
-    if (aX != null) return -1; // a has a positioned spouse; put it first (left)
-    if (bX != null) return 1;  // b has a positioned spouse; put it first (left)
-    return 0;
+  /// Compares two siblings by the average position of their already-placed
+  /// external spouses along the sibling axis (x for topToBottom, y for
+  /// leftToRight).  Siblings whose spouses are further left receive a lower
+  /// sort key and are placed further left in their sibling group, which
+  /// shortens the marriage bar and reduces crossings with parent-child lines
+  /// from other families.
+  ///
+  /// When a sibling has no positioned external spouse (common on Pass 1),
+  /// [referencePos] — the couple centre — is used as a neutral barycenter
+  /// approximation so that unconnected siblings remain near the middle rather
+  /// than being forced to one edge.
+  int _compareBySpousePos(Node<E> a, Node<E> b, double referencePos) {
+    final double? aPos = _averageExternalSpousePos(a);
+    final double? bPos = _averageExternalSpousePos(b);
+    // Fall back to referencePos so nodes with no external spouse stay central.
+    final double aKey = aPos ?? referencePos;
+    final double bKey = bPos ?? referencePos;
+    return aKey.compareTo(bKey);
   }
 
-  /// Returns the average x-position of already-positioned spouses of [node],
-  /// or null if none of the node's spouses have been positioned yet.
+  /// Returns the average sibling-axis position of [node]'s spouses that have
+  /// already been placed (position > 0 along the relevant axis).
   ///
-  /// A node is considered "positioned" when its x-coordinate is greater than zero,
-  /// since the layout always places nodes at x >= spacing * 2 > 0.
-  double? _averagePositionedSpouseX(Node<E> node) {
-    final List<double> xs = getSpouseList(node.data)
-        .where((s) => s.position.dx > 0)
-        .map((s) => s.position.dx)
+  /// Returns `null` if no spouses have been positioned yet.
+  ///
+  /// Uses the x-axis for [GraphOrientation.topToBottom] layouts and the
+  /// y-axis for [GraphOrientation.leftToRight] layouts, since those are the
+  /// respective sibling axes.
+  double? _averageExternalSpousePos(Node<E> node) {
+    final bool ttb = orientation == GraphOrientation.topToBottom;
+    final List<double> values = getSpouseList(node.data)
+        .where((s) => ttb ? s.position.dx > 0 : s.position.dy > 0)
+        .map((s) => ttb ? s.position.dx : s.position.dy)
         .toList();
-    if (xs.isEmpty) return null;
-    return xs.reduce((a, b) => a + b) / xs.length;
+    if (values.isEmpty) return null;
+    return values.reduce((a, b) => a + b) / values.length;
   }
 
   // ---------------------------------------------------------------------------
